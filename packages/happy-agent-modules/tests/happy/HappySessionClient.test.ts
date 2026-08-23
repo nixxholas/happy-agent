@@ -66,8 +66,11 @@ class FakeSocket implements HappySocket {
     readonly #listeners = new Map<string, (...values: any[]) => void>();
     /** What the next acknowledged emit answers with, in the order they are asked for. */
     acknowledgements: unknown[] = [];
+    connectAfterAcknowledgement = false;
+    onDelayedConnect: (() => void) | undefined;
 
     connect(): void {
+        if (this.connectAfterAcknowledgement) return;
         this.#listeners.get("connect")?.();
     }
 
@@ -82,6 +85,13 @@ class FakeSocket implements HappySocket {
             (callback as (answer: unknown) => void)(
                 this.acknowledgements.shift() ?? { result: "success", version: 1 },
             );
+            if (this.connectAfterAcknowledgement) {
+                this.connectAfterAcknowledgement = false;
+                queueMicrotask(() => {
+                    this.onDelayedConnect?.();
+                    this.#listeners.get("connect")?.();
+                });
+            }
         }
     }
 
@@ -344,6 +354,33 @@ describe("keeping one session in step with Happy", () => {
             providerId: "codex",
         });
         expect(await sync.readSession(store.context, AGENT_ID)).toMatchObject({ lastRemoteSeq: 7 });
+        await session.close();
+    });
+
+    it("does not lose a socket wake-up while a sync pass is settling", async () => {
+        const server = fakeServer();
+        const socket = new FakeSocket();
+        socket.connectAfterAcknowledgement = true;
+        socket.onDelayedConnect = () => {
+            server.deliver([
+                remoteMessage(1, "remote-message-1", {
+                    content: { text: "arrived during connect", type: "text" },
+                    role: "user",
+                }),
+            ]);
+        };
+        const { calls, operations } = fakeOperations();
+        const session = client({ operations, server, socket });
+
+        await session.settle();
+        for (let attempt = 0; attempt < 20 && !calls.some((call) => call.kind === "submit"); attempt++) {
+            await new Promise((resolve) => setTimeout(resolve, 1));
+        }
+
+        expect(calls.find((call) => call.kind === "submit")?.detail).toMatchObject({
+            text: "arrived during connect",
+        });
+        expect(await sync.readSession(store.context, AGENT_ID)).toMatchObject({ lastRemoteSeq: 1 });
         await session.close();
     });
 

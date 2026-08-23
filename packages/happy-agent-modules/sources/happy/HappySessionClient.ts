@@ -199,6 +199,10 @@ export class HappySessionClient {
         this.#clearRetry();
         this.#syncPromise = this.#runSyncLoop().finally(() => {
             this.#syncPromise = undefined;
+            // A socket notification can land after the loop's final condition
+            // check but before this promise releases ownership. Preserve that
+            // wake-up by starting a fresh pass once the current one is gone.
+            if (this.#needsAnotherSync && !this.#closed) this.kick();
         });
     }
 
