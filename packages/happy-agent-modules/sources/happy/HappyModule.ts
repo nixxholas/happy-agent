@@ -274,7 +274,7 @@ export class HappyModule
             throw new Error(`No agent exists for Happy session "${agentId}".`);
         }
         const current = selectionFromConfig(config, this.#defaultSelection());
-        const next = checkedSelection(system.models, {
+        const next = resolveHappySelection(system.models, {
             effort: message.selection.effort ?? current.effort,
             modelId: message.selection.modelId ?? current.modelId,
             permissionMode: message.selection.permissionMode ?? current.permissionMode,
@@ -353,7 +353,7 @@ export class HappyModule
 
         const owner = await this.#workspaces.resolvePath(ctx, request.cwd);
         const cwd = owner.workspace?.path ?? owner.project.repositoryRef;
-        const selection = checkedSelection(system.models, {
+        const selection = resolveHappySelection(system.models, {
             effort: request.effort,
             modelId: request.modelId,
             permissionMode: request.permissionMode,
@@ -482,24 +482,32 @@ function agentConfigFor(cwd: string, selection: HappySelection): AgentConfig {
     };
 }
 
-function checkedSelection(
+export function resolveHappySelection(
     models: readonly HappySelectionModel[],
     selection: HappySelection,
 ): HappySelection {
     if (!Value.Check(happySelectionSchema, selection)) {
         throw new Error("The Happy model selection is invalid.");
     }
-    const model = models.find(
+    const exact = models.find(
         (candidate) =>
             candidate.id === selection.modelId && candidate.providerId === selection.providerId,
     );
+    const aliases = exact === undefined
+        ? models.filter(
+              (candidate) =>
+                  candidate.providerId === selection.providerId &&
+                  candidate.id.split("/").at(-1) === selection.modelId,
+          )
+        : [];
+    const model = exact ?? (aliases.length === 1 ? aliases[0] : undefined);
     if (model === undefined) {
         throw new Error("That model is not available in this Rig.");
     }
     if (!model.effortLevels.includes(selection.effort)) {
         throw new Error("That reasoning level is not available for this model.");
     }
-    return selection;
+    return { ...selection, modelId: model.id, providerId: model.providerId };
 }
 
 function fingerprint(configuration: HappyConnectionConfiguration): string {
