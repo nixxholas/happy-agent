@@ -106,11 +106,13 @@ export class HappyModule
     readonly #userInput: UserInputModule;
     readonly #workspaces: WorkspacesModule;
     readonly #sync = createHappySyncDatabase();
+    readonly #attaching = new Map<string, Promise<ConnectedAgent | undefined>>();
     #agentSystem: AgentSystemRef<LibSQLDatabase> | undefined;
     #configuration: HappyConnectionConfiguration | undefined;
     #context: Context | undefined;
     #fingerprint = "";
     #machine: HappyMachineClient | undefined;
+    #stopping = false;
 
     constructor(
         config: ConfigModule,
@@ -233,8 +235,10 @@ export class HappyModule
 
     /** Stops talking to Happy, which the daemon does as it shuts down. */
     async stop(): Promise<void> {
+        this.#stopping = true;
         this.#machine?.close();
         this.#machine = undefined;
+        await Promise.allSettled(this.#attaching.values());
         const agents = [...this.#agents.values()];
         this.#agents.clear();
         await Promise.all(agents.map(async (agent) => await agent.client.close()));
@@ -284,6 +288,7 @@ export class HappyModule
         try {
             await system.send(ctx, agentId, messageFrom(message), {
                 ...messageOptions,
+                id: happyInboundMessageId(message.remoteMessageId),
                 metadata: {
                     ...messageOptions.metadata,
                     happy: { remoteMessageId: message.remoteMessageId },
@@ -370,8 +375,15 @@ export class HappyModule
     }
 
     async #attach(ctx: Context, agentId: string): Promise<ConnectedAgent | undefined> {
+        if (this.#stopping) return undefined;
         const existing = this.#agents.get(agentId);
         if (existing !== undefined) return existing;
+        return await runSingleFlight(this.#attaching, agentId, async () => {
+            return this.#agents.get(agentId) ?? (await this.#createAttachment(ctx, agentId));
+        });
+    }
+
+    async #createAttachment(ctx: Context, agentId: string): Promise<ConnectedAgent | undefined> {
         const configuration = this.#configuration;
         const context = this.#context;
         if (configuration === undefined || context === undefined) return undefined;
@@ -389,6 +401,7 @@ export class HappyModule
             },
             Date.now(),
         );
+        if (this.#stopping) return undefined;
         const attached: ConnectedAgent = {
             client: new HappySessionClient({
                 agentId,
@@ -493,13 +506,14 @@ export function resolveHappySelection(
         (candidate) =>
             candidate.id === selection.modelId && candidate.providerId === selection.providerId,
     );
-    const aliases = exact === undefined
-        ? models.filter(
-              (candidate) =>
-                  candidate.providerId === selection.providerId &&
-                  candidate.id.split("/").at(-1) === selection.modelId,
-          )
-        : [];
+    const aliases =
+        exact === undefined
+            ? models.filter(
+                  (candidate) =>
+                      candidate.providerId === selection.providerId &&
+                      candidate.id.split("/").at(-1) === selection.modelId,
+              )
+            : [];
     const model = exact ?? (aliases.length === 1 ? aliases[0] : undefined);
     if (model === undefined) {
         throw new Error("That model is not available in this Rig.");
@@ -517,6 +531,27 @@ function fingerprint(configuration: HappyConnectionConfiguration): string {
         .update(configuration.serverUrl)
         .digest("hex")
         .slice(0, 32);
+}
+
+/** Stable Agent Base identity for idempotent delivery of one Happy server message. */
+export function happyInboundMessageId(remoteMessageId: string): string {
+    return `h${createHash("sha256").update(remoteMessageId, "utf8").digest("hex").slice(0, 31)}`;
+}
+
+export async function runSingleFlight<Key, Value>(
+    pending: Map<Key, Promise<Value>>,
+    key: Key,
+    operation: () => Promise<Value>,
+): Promise<Value> {
+    const existing = pending.get(key);
+    if (existing !== undefined) return await existing;
+    const running = Promise.resolve().then(operation);
+    pending.set(key, running);
+    try {
+        return await running;
+    } finally {
+        if (pending.get(key) === running) pending.delete(key);
+    }
 }
 
 function messageFrom(message: HappyInboundMessage): SessionUserMessage {
