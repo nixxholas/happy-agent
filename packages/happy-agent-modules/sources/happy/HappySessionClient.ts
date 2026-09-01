@@ -2,7 +2,7 @@ import { Type } from "@sinclair/typebox";
 import { Value } from "@sinclair/typebox/value";
 import type { Context } from "@steve.kite/stdlib";
 
-import type { UserInputRequest } from "@slopus/happy-agent-modules";
+import type { UserInputRequest } from "../userInput/UserInputRequest.js";
 import {
     createHappyAgentState,
     rememberHappyResolvedCommunication,
@@ -199,6 +199,10 @@ export class HappySessionClient {
         this.#clearRetry();
         this.#syncPromise = this.#runSyncLoop().finally(() => {
             this.#syncPromise = undefined;
+            // A socket notification can land after the loop's final condition
+            // check but before this promise releases ownership. Preserve that
+            // wake-up by starting a fresh pass once the current one is gone.
+            if (this.#needsAnotherSync && !this.#closed) this.kick();
         });
     }
 

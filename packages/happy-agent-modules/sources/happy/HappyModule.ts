@@ -24,6 +24,7 @@ import { SchedulingModule } from "../scheduling/index.js";
 import { UserInputModule, type UserInputRequest } from "../userInput/index.js";
 import { WorkspacesModule } from "../workspaces/index.js";
 import { ConfigModule } from "../config/index.js";
+import { DutyModule } from "../duty/index.js";
 import type { SessionInputBlock, SessionUserMessage } from "@slopus/happy-providers";
 import { afterCommit, detach, type Context } from "@steve.kite/stdlib";
 import type { LibSQLDatabase } from "drizzle-orm/libsql";
@@ -41,6 +42,7 @@ import type {
 import { HappySessionClient, type HappySessionOperations } from "./HappySessionClient.js";
 import { createHappySyncDatabase, happySyncMigrations } from "./HappySyncDatabase.js";
 import { HappyMessageMapper } from "./mapHappyMessages.js";
+import { createHappyDutyMachineRpcHandlers } from "./createHappyDutyMachineRpcHandlers.js";
 import { resolveHappyUserInputAnswers } from "./resolveHappyUserInputAnswers.js";
 
 /** How many agents one daemon keeps connected to Happy at once. */
@@ -97,20 +99,24 @@ export class HappyModule
     readonly migrations = happySyncMigrations;
     readonly #agents = new Map<string, ConnectedAgent>();
     readonly #config: ConfigModule;
+    readonly #duties: DutyModule;
     readonly #history: HistoryModule;
     readonly #scheduling: SchedulingModule;
     readonly #projects: ProjectsModule;
     readonly #userInput: UserInputModule;
     readonly #workspaces: WorkspacesModule;
     readonly #sync = createHappySyncDatabase();
+    readonly #attaching = new Map<string, Promise<ConnectedAgent | undefined>>();
     #agentSystem: AgentSystemRef<LibSQLDatabase> | undefined;
     #configuration: HappyConnectionConfiguration | undefined;
     #context: Context | undefined;
     #fingerprint = "";
     #machine: HappyMachineClient | undefined;
+    #stopping = false;
 
     constructor(
         config: ConfigModule,
+        duties: DutyModule,
         events: EventsModule,
         history: HistoryModule,
         projects: ProjectsModule,
@@ -119,6 +125,7 @@ export class HappyModule
         workspaces: WorkspacesModule,
     ) {
         this.#config = config;
+        this.#duties = duties;
         this.#history = history;
         this.#projects = projects;
         this.#scheduling = scheduling;
@@ -193,17 +200,45 @@ export class HappyModule
             context,
             models: () => this.models(),
             operations: this,
+            rpcHandlers: createHappyDutyMachineRpcHandlers(this.#duties),
             remoteSessionId: async (agentId) =>
                 (await this.#sync.readSession(context, agentId))?.remoteSessionId,
             version: this.#config.configuration.version,
         });
         this.#machine.start();
+        await this.#restoreSessions(context);
+    }
+
+    /** Reconnect every durable Happy projection that belonged to this account before restart. */
+    async #restoreSessions(ctx: Context): Promise<void> {
+        const system = this.#system();
+        const agentIds = await this.#sync.listAgentIds(
+            ctx,
+            this.#fingerprint,
+            MAX_CONNECTED_AGENTS,
+        );
+        for (const agentId of agentIds) {
+            try {
+                if ((await system.config(ctx, agentId)) === undefined) {
+                    await this.#sync.removeSession(ctx, agentId);
+                    continue;
+                }
+                await this.#attach(ctx, agentId);
+            } catch (error: unknown) {
+                ctx.log.error(
+                    { agentId, error },
+                    "A persisted Happy session could not reconnect after restart.",
+                );
+            }
+        }
     }
 
     /** Stops talking to Happy, which the daemon does as it shuts down. */
     async stop(): Promise<void> {
+        this.#stopping = true;
         this.#machine?.close();
         this.#machine = undefined;
+        await Promise.allSettled(this.#attaching.values());
         const agents = [...this.#agents.values()];
         this.#agents.clear();
         await Promise.all(agents.map(async (agent) => await agent.client.close()));
@@ -243,7 +278,7 @@ export class HappyModule
             throw new Error(`No agent exists for Happy session "${agentId}".`);
         }
         const current = selectionFromConfig(config, this.#defaultSelection());
-        const next = checkedSelection(system.models, {
+        const next = resolveHappySelection(system.models, {
             effort: message.selection.effort ?? current.effort,
             modelId: message.selection.modelId ?? current.modelId,
             permissionMode: message.selection.permissionMode ?? current.permissionMode,
@@ -253,6 +288,7 @@ export class HappyModule
         try {
             await system.send(ctx, agentId, messageFrom(message), {
                 ...messageOptions,
+                id: happyInboundMessageId(message.remoteMessageId),
                 metadata: {
                     ...messageOptions.metadata,
                     happy: { remoteMessageId: message.remoteMessageId },
@@ -322,7 +358,7 @@ export class HappyModule
 
         const owner = await this.#workspaces.resolvePath(ctx, request.cwd);
         const cwd = owner.workspace?.path ?? owner.project.repositoryRef;
-        const selection = checkedSelection(system.models, {
+        const selection = resolveHappySelection(system.models, {
             effort: request.effort,
             modelId: request.modelId,
             permissionMode: request.permissionMode,
@@ -339,8 +375,15 @@ export class HappyModule
     }
 
     async #attach(ctx: Context, agentId: string): Promise<ConnectedAgent | undefined> {
+        if (this.#stopping) return undefined;
         const existing = this.#agents.get(agentId);
         if (existing !== undefined) return existing;
+        return await runSingleFlight(this.#attaching, agentId, async () => {
+            return this.#agents.get(agentId) ?? (await this.#createAttachment(ctx, agentId));
+        });
+    }
+
+    async #createAttachment(ctx: Context, agentId: string): Promise<ConnectedAgent | undefined> {
         const configuration = this.#configuration;
         const context = this.#context;
         if (configuration === undefined || context === undefined) return undefined;
@@ -358,6 +401,7 @@ export class HappyModule
             },
             Date.now(),
         );
+        if (this.#stopping) return undefined;
         const attached: ConnectedAgent = {
             client: new HappySessionClient({
                 agentId,
@@ -451,24 +495,33 @@ function agentConfigFor(cwd: string, selection: HappySelection): AgentConfig {
     };
 }
 
-function checkedSelection(
+export function resolveHappySelection(
     models: readonly HappySelectionModel[],
     selection: HappySelection,
 ): HappySelection {
     if (!Value.Check(happySelectionSchema, selection)) {
         throw new Error("The Happy model selection is invalid.");
     }
-    const model = models.find(
+    const exact = models.find(
         (candidate) =>
             candidate.id === selection.modelId && candidate.providerId === selection.providerId,
     );
+    const aliases =
+        exact === undefined
+            ? models.filter(
+                  (candidate) =>
+                      candidate.providerId === selection.providerId &&
+                      candidate.id.split("/").at(-1) === selection.modelId,
+              )
+            : [];
+    const model = exact ?? (aliases.length === 1 ? aliases[0] : undefined);
     if (model === undefined) {
         throw new Error("That model is not available in this Rig.");
     }
     if (!model.effortLevels.includes(selection.effort)) {
         throw new Error("That reasoning level is not available for this model.");
     }
-    return selection;
+    return { ...selection, modelId: model.id, providerId: model.providerId };
 }
 
 function fingerprint(configuration: HappyConnectionConfiguration): string {
@@ -478,6 +531,27 @@ function fingerprint(configuration: HappyConnectionConfiguration): string {
         .update(configuration.serverUrl)
         .digest("hex")
         .slice(0, 32);
+}
+
+/** Stable Agent Base identity for idempotent delivery of one Happy server message. */
+export function happyInboundMessageId(remoteMessageId: string): string {
+    return `h${createHash("sha256").update(remoteMessageId, "utf8").digest("hex").slice(0, 31)}`;
+}
+
+export async function runSingleFlight<Key, Value>(
+    pending: Map<Key, Promise<Value>>,
+    key: Key,
+    operation: () => Promise<Value>,
+): Promise<Value> {
+    const existing = pending.get(key);
+    if (existing !== undefined) return await existing;
+    const running = Promise.resolve().then(operation);
+    pending.set(key, running);
+    try {
+        return await running;
+    } finally {
+        if (pending.get(key) === running) pending.delete(key);
+    }
 }
 
 function messageFrom(message: HappyInboundMessage): SessionUserMessage {
