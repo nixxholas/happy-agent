@@ -39,12 +39,22 @@ internal sealed class PlanWindow
 internal sealed class PlanEntry
 {
     public string ProviderId;
+    public string GroupId;
+    public string GroupLabel;
     public string Type;
     public string Name;
     public string PlanName;
     public List<PlanWindow> Windows = new List<PlanWindow>();
     public PlanWindow Fable;
     public bool Exhausted;
+
+    public static string DisplayName(string accountName, string vendorName, string groupLabel)
+    {
+        if (string.IsNullOrEmpty(groupLabel)) return accountName;
+        if (string.Equals(accountName, vendorName, StringComparison.OrdinalIgnoreCase) || accountName == "Current CLI")
+            return groupLabel;
+        return accountName + " \u00b7 " + groupLabel;
+    }
 
     public bool IsPlaceholder { get { return Windows.Count == 0; } }
 
@@ -122,13 +132,13 @@ internal sealed class PlanVendor
 /// </summary>
 internal sealed class PlanBook
 {
-    private readonly Dictionary<string, PlanEntry> readings = new Dictionary<string, PlanEntry>();
+    private readonly Dictionary<string, List<PlanEntry>> readings = new Dictionary<string, List<PlanEntry>>();
     private readonly Dictionary<string, string> names = new Dictionary<string, string>();
     private readonly HashSet<string> shown = new HashSet<string>();
     private readonly Dictionary<string, HashSet<PlanWindowKind>> columns = new Dictionary<string, HashSet<PlanWindowKind>>();
 
     /// <summary>Vendors the daemon can read usage for; others never get a row.</summary>
-    private static bool IsReadable(string type) { return type == "claude" || type == "codex" || type == "grok"; }
+    private static bool IsReadable(string type) { return type == "claude" || type == "codex" || type == "grok" || type == "antigravity"; }
 
     public List<PlanVendor> Update(UsageProvider[] providers, DateTime now)
     {
@@ -137,32 +147,42 @@ internal sealed class PlanBook
         {
             if (provider.Id == null || provider.Enabled == false || provider.Hidden == true) continue;
             string type = provider.Type ?? "unknown";
+            string vendorName = VendorName(type);
             if (provider.Configured) names[provider.Id] = provider.Name ?? ProviderName(provider.Id);
             string name;
             if (!names.TryGetValue(provider.Id, out name)) name = ProviderName(provider.Id);
-            PlanEntry previous;
+            List<PlanEntry> previous;
             readings.TryGetValue(provider.Id, out previous);
-            PlanEntry fresh = Read(provider, type);
+            List<PlanEntry> fresh = Read(provider, type);
             bool awaiting = provider.Refreshing == true || !provider.CheckedAt.HasValue;
-            PlanEntry entry;
-            if (fresh != null) entry = Carry(fresh, previous, now);
-            else if (previous != null) entry = Carry(previous, null, now);
+            List<PlanEntry> entries;
+            if (fresh != null && fresh.Count > 0) entries = CarryAll(fresh, previous, now);
+            else if (previous != null && previous.Count > 0) entries = CarryAll(previous, null, now);
             else if (IsReadable(type) && (awaiting || shown.Contains(provider.Id)))
-                entry = new PlanEntry { ProviderId = provider.Id, Type = type };
+            {
+                entries = new List<PlanEntry>();
+                entries.Add(new PlanEntry { ProviderId = provider.Id, Type = type });
+            }
             else continue;
-            entry.Name = name;
-            if (!entry.IsPlaceholder) readings[provider.Id] = entry;
+            var measured = new List<PlanEntry>();
+            foreach (PlanEntry entry in entries)
+            {
+                entry.Name = PlanEntry.DisplayName(name, vendorName, entry.GroupLabel);
+                if (!entry.IsPlaceholder) measured.Add(entry);
+            }
+            if (measured.Count > 0) readings[provider.Id] = measured;
             shown.Add(provider.Id);
             HashSet<PlanWindowKind> known;
             if (!columns.TryGetValue(type, out known)) columns[type] = known = new HashSet<PlanWindowKind>();
-            foreach (PlanWindow window in entry.Windows) known.Add(window.Kind);
+            foreach (PlanEntry entry in entries)
+                foreach (PlanWindow window in entry.Windows) known.Add(window.Kind);
             PlanVendor vendor = vendors.Find(v => v.Type == type);
             if (vendor == null)
             {
-                vendor = new PlanVendor { Type = type, Name = VendorName(type) };
+                vendor = new PlanVendor { Type = type, Name = vendorName };
                 vendors.Add(vendor);
             }
-            vendor.Plans.Add(entry);
+            vendor.Plans.AddRange(entries);
         }
         foreach (PlanVendor vendor in vendors)
         {
@@ -174,26 +194,84 @@ internal sealed class PlanBook
         return vendors;
     }
 
+    private static List<PlanEntry> CarryAll(List<PlanEntry> fresh, List<PlanEntry> previous, DateTime now)
+    {
+        var result = new List<PlanEntry>();
+        var seenGroups = new HashSet<string>();
+        foreach (PlanEntry entry in fresh)
+        {
+            if (!string.IsNullOrEmpty(entry.GroupId)) seenGroups.Add(entry.GroupId);
+            PlanEntry prior = previous == null ? null : previous.Find(p => p.GroupId == entry.GroupId);
+            result.Add(Carry(entry, prior, now));
+        }
+        if (previous != null)
+        {
+            foreach (PlanEntry prior in previous)
+            {
+                if (!string.IsNullOrEmpty(prior.GroupId) && !seenGroups.Contains(prior.GroupId))
+                    result.Add(Carry(prior, null, now));
+            }
+        }
+        return result;
+    }
+
     /// <summary>
     /// The session and the week when the vendor reports them, and a monthly window only when there
     /// is no session, so a week-and-month pair still has both. Null when no window was reported.
     /// </summary>
-    private static PlanEntry Read(UsageProvider provider, string type)
+    private static List<PlanEntry> Read(UsageProvider provider, string type)
     {
-        if (provider.Usage == null || provider.Usage.Windows == null) return null;
-        UsageWindows windows = provider.Usage.Windows;
-        var entry = new PlanEntry
+        if (provider.Usage == null) return null;
+        string planName = string.IsNullOrEmpty(provider.Usage.PlanName) ? null : provider.Usage.PlanName;
+        bool usageExhausted = provider.Usage.Exhausted == true;
+        var entries = new List<PlanEntry>();
+        if (provider.Usage.Groups != null && provider.Usage.Groups.Length > 0)
         {
-            ProviderId = provider.Id,
-            Type = type,
-            PlanName = string.IsNullOrEmpty(provider.Usage.PlanName) ? null : provider.Usage.PlanName,
-            Exhausted = provider.Usage.Exhausted == true,
-            Fable = Window(windows.Fable, PlanWindowKind.Fable),
-        };
-        AddWindow(entry, windows.Session, PlanWindowKind.Session);
-        AddWindow(entry, windows.Week, PlanWindowKind.Week);
-        if (windows.Session == null) AddWindow(entry, windows.Month, PlanWindowKind.Month);
-        return entry.IsPlaceholder ? null : entry;
+            bool anyGroupFull = false;
+            var candidates = new List<PlanEntry>();
+            foreach (UsageGroup group in provider.Usage.Groups)
+            {
+                if (group == null || group.Windows == null) continue;
+                var candidate = new PlanEntry
+                {
+                    ProviderId = provider.Id,
+                    GroupId = string.IsNullOrEmpty(group.Id) ? null : group.Id,
+                    GroupLabel = string.IsNullOrEmpty(group.Label) ? null : group.Label,
+                    Type = type,
+                    PlanName = planName,
+                };
+                AddWindow(candidate, group.Windows.Session, PlanWindowKind.Session);
+                AddWindow(candidate, group.Windows.Week, PlanWindowKind.Week);
+                if (group.Windows.Session == null) AddWindow(candidate, group.Windows.Month, PlanWindowKind.Month);
+                if (candidate.IsPlaceholder) continue;
+                if (candidate.Windows.Exists(w => w.IsFull)) anyGroupFull = true;
+                candidates.Add(candidate);
+            }
+            foreach (PlanEntry candidate in candidates)
+            {
+                candidate.Exhausted = anyGroupFull
+                    ? (usageExhausted && candidate.Windows.Exists(w => w.IsFull))
+                    : usageExhausted;
+                entries.Add(candidate);
+            }
+        }
+        if (entries.Count == 0 && provider.Usage.Windows != null)
+        {
+            UsageWindows windows = provider.Usage.Windows;
+            var entry = new PlanEntry
+            {
+                ProviderId = provider.Id,
+                Type = type,
+                PlanName = planName,
+                Exhausted = usageExhausted,
+                Fable = Window(windows.Fable, PlanWindowKind.Fable),
+            };
+            AddWindow(entry, windows.Session, PlanWindowKind.Session);
+            AddWindow(entry, windows.Week, PlanWindowKind.Week);
+            if (windows.Session == null) AddWindow(entry, windows.Month, PlanWindowKind.Month);
+            if (!entry.IsPlaceholder) entries.Add(entry);
+        }
+        return entries.Count == 0 ? null : entries;
     }
 
     private static void AddWindow(PlanEntry entry, UsageWindow reported, PlanWindowKind kind)
@@ -229,6 +307,8 @@ internal sealed class PlanBook
         return new PlanEntry
         {
             ProviderId = entry.ProviderId,
+            GroupId = entry.GroupId,
+            GroupLabel = entry.GroupLabel ?? (previous == null ? null : previous.GroupLabel),
             Type = entry.Type,
             Name = entry.Name,
             PlanName = entry.PlanName ?? (previous == null ? null : previous.PlanName),
@@ -254,6 +334,7 @@ internal sealed class PlanBook
     public static string ProviderName(string id)
     {
         if (id == "claude" || id == "codex" || id == "grok") return "Current CLI";
+        if (id == "antigravity") return "Antigravity";
         if (id == "bedrock") return "Bedrock";
         return CultureInfo.CurrentCulture.TextInfo.ToTitleCase((id ?? "Provider").Replace('_', ' ').Replace('-', ' ').Replace('.', ' '));
     }
@@ -265,6 +346,7 @@ internal sealed class PlanBook
             case "claude": return "Claude";
             case "codex": return "Codex";
             case "grok": return "Grok";
+            case "antigravity": return "Antigravity";
             case "bedrock": return "Amazon Bedrock";
             case "smart": return "Pool";
             default: return "Provider";

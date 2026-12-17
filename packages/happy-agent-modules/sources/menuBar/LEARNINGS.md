@@ -138,7 +138,11 @@ vendor, and a header names them only when its columns differ from the vendor abo
 Fable's weekly allowance never gets a gauge. A Fable column, shown whenever Fable was the tightest
 window, narrowed every Claude row and cut off names and plans, so it was removed at the person's
 request. Fable lives in the tooltip; when it is the window blocking the account, the week's ring
-turns red in its place and the reset column shows Fable's reset in red.
+turns red in its place and the reset column shows Fable's reset in red. Multi-bucket vendors such as
+Antigravity report full session-and-week pairs per model bucket (`Gemini Models` and `Claude and
+GPT models`) in `usage.groups`; `PlanBook` renders and remembers one row per bucket under the
+`ANTIGRAVITY` header, using the same `Session`, `Week`, and local `Resets` columns without adding
+gauge columns.
 
 The reset belongs to the window holding the account back — while any window is full, Fable
 included, the full window that resets last — and is red while the account is blocked. Under a day

@@ -6,17 +6,26 @@ import {
     type ClaudeUsageEndpointRefusal,
     fetchCodexProviderUsage,
     fetchGrokProviderUsage,
-    type ProviderUsage,
 } from "@slopus/happy-providers";
 
 import type { HappyAgentConfigValues } from "../ConfigModule.js";
+import {
+    fetchAntigravityProviderUsage,
+    type ConfiguredProviderUsage,
+    type ConfiguredProviderUsageVendor,
+    type ProviderUsageWindowGroup,
+} from "./harnessUsage.js";
 import { readClaudeSettingsEnvironment } from "./readClaudeSettingsEnvironment.js";
+
+export type { ConfiguredProviderUsage, ConfiguredProviderUsageVendor, ProviderUsageWindowGroup };
 
 export interface LoadConfiguredProviderUsageOptions {
     readonly environment: NodeJS.ProcessEnv;
+    readonly harnesses?: HappyAgentConfigValues["harnesses"];
     readonly providerId: string;
     readonly providers: HappyAgentConfigValues["providers"];
     readonly ignoreEnabled?: boolean;
+    readonly onSignIn?: (signIn: "signed_out") => void;
     readonly signal?: AbortSignal;
     /** How to read an account whose vendor offers more than one way. */
     readonly method?: ProviderUsageReadMethod;
@@ -45,7 +54,12 @@ export function hasConfiguredProviderUsageSource(
 ): boolean {
     const provider = providers[providerId];
     if (provider === undefined) return false;
-    if (provider.type !== "codex" && provider.type !== "claude" && provider.type !== "grok") {
+    if (
+        provider.type !== "codex" &&
+        provider.type !== "claude" &&
+        provider.type !== "grok" &&
+        provider.type !== "antigravity"
+    ) {
         return false;
     }
     return provider.apiKey === undefined;
@@ -54,7 +68,7 @@ export function hasConfiguredProviderUsageSource(
 /** Ask one configured account through the usage API its vendor actually supplies. */
 export async function loadConfiguredProviderUsage(
     options: LoadConfiguredProviderUsageOptions,
-): Promise<ProviderUsage | null> {
+): Promise<ConfiguredProviderUsage | null> {
     const provider = options.providers[options.providerId];
     if (provider === undefined || (provider.enabled === false && options.ignoreEnabled !== true)) {
         return null;
@@ -136,6 +150,24 @@ export async function loadConfiguredProviderUsage(
             ...providerFetch,
         });
     }
+    if (provider.type === "antigravity") {
+        // An explicit Gemini API key is billed independently from the signed-in Google account
+        // whose subscription quota `agy -p /usage` reads.
+        if (provider.apiKey !== undefined) return null;
+        const harness = options.harnesses?.[options.providerId];
+        const command = provider.command ?? harness?.command;
+        const agyEnv: NodeJS.ProcessEnv = {
+            ...env,
+            ...(harness?.env === undefined ? {} : harness.env),
+        };
+        return await fetchAntigravityProviderUsage({
+            ...(command === undefined ? {} : { command }),
+            env: agyEnv,
+            ...(options.onSignIn === undefined ? {} : { onSignIn: options.onSignIn }),
+            providerId: options.providerId,
+            ...(options.signal === undefined ? {} : { signal: options.signal }),
+        });
+    }
 
     // Bedrock usage belongs to AWS billing; Bedrock exposes no coding-account quota endpoint.
     return null;
@@ -173,6 +205,7 @@ function providerEnvironment(isolated: boolean, environment: NodeJS.ProcessEnv):
         "CLAUDE_CODE_USE_FOUNDRY",
         "CLAUDE_CODE_USE_VERTEX",
         "CODEX_HOME",
+        "GEMINI_API_KEY",
         "GROK_HOME",
         "OPENAI_API_KEY",
         "XAI_API_KEY",

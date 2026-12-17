@@ -300,7 +300,10 @@ To let a Happy agent start Antigravity sessions on the user's Google account:
    starts it with
    `model = "antigravity/gemini-3.8-flash"`.
 
-The quota is shown to agents only; the app's usage panel does not show Antigravity yet.
+The signed-in Antigravity account's subscription quota (`Gemini Models` and any secondary buckets
+such as `Claude and GPT models`, with five-hour and weekly remaining percentages and reset times)
+is also polled by the daemon, published through `GET /v0/usage`, `POST /v0/usage/refresh`, and
+`provider.usage.updated`, and displayed in the menu bar alongside Claude, Codex, and Grok.
 
 ## Generic ACP agents
 

@@ -44,10 +44,13 @@ struct PlanWindow {
 }
 
 /// One provider account's plan: the windows its row draws as gauges, and Claude's separate Fable
-/// allowance, which has no gauge of its own. An account with no reading yet has no windows and
-/// draws as a placeholder in its place.
+/// allowance, which has no gauge of its own. Multi-bucket vendors such as Antigravity produce one
+/// entry per model bucket (`groupId` / `groupLabel`). An account with no reading yet has no windows
+/// and draws as a placeholder in its place.
 struct PlanEntry {
     let providerId: String
+    let groupId: String?
+    let groupLabel: String?
     let vendorType: String
     let vendor: String
     let name: String
@@ -55,6 +58,30 @@ struct PlanEntry {
     let windows: [PlanWindow]
     let fable: PlanWindow?
     let exhausted: Bool
+
+    init(
+        providerId: String,
+        groupId: String? = nil,
+        groupLabel: String? = nil,
+        vendorType: String,
+        vendor: String,
+        name: String,
+        planName: String?,
+        windows: [PlanWindow],
+        fable: PlanWindow?,
+        exhausted: Bool
+    ) {
+        self.providerId = providerId
+        self.groupId = groupId
+        self.groupLabel = groupLabel
+        self.vendorType = vendorType
+        self.vendor = vendor
+        self.name = name
+        self.planName = planName
+        self.windows = windows
+        self.fable = fable
+        self.exhausted = exhausted
+    }
 
     var isPlaceholder: Bool { windows.isEmpty }
 
@@ -80,6 +107,16 @@ struct PlanEntry {
         guard isBlocked, let limiting else { return false }
         return limiting.kind == window.kind || (limiting.kind == .fable && window.kind == .week)
     }
+
+    static func displayName(accountName: String, vendor: String, groupLabel: String?) -> String {
+        guard let groupLabel, !groupLabel.isEmpty else { return accountName }
+        if accountName.caseInsensitiveCompare(vendor) == .orderedSame
+            || accountName == "Current CLI"
+        {
+            return groupLabel
+        }
+        return "\(accountName) · \(groupLabel)"
+    }
 }
 
 /// The accounts of one vendor, in the order the desktop model picker lists them.
@@ -97,10 +134,42 @@ struct PlanReading {
     let type: String
     /// The configured friendly name, or `nil` when configuration could not be read this time.
     let name: String?
-    /// The latest reading, or `nil` before the first one arrives.
-    let entry: PlanEntry?
+    /// The latest readings (one per model bucket when grouped), or empty before the first arrives.
+    let entries: [PlanEntry]
     /// No reading yet, but the daemon has not finished asking: one is on its way.
     let awaiting: Bool
+
+    var entry: PlanEntry? { entries.first }
+
+    init(
+        providerId: String,
+        type: String,
+        name: String?,
+        entries: [PlanEntry],
+        awaiting: Bool
+    ) {
+        self.providerId = providerId
+        self.type = type
+        self.name = name
+        self.entries = entries
+        self.awaiting = awaiting
+    }
+
+    init(
+        providerId: String,
+        type: String,
+        name: String?,
+        entry: PlanEntry?,
+        awaiting: Bool
+    ) {
+        self.init(
+            providerId: providerId,
+            type: type,
+            name: name,
+            entries: entry.map { [$0] } ?? [],
+            awaiting: awaiting
+        )
+    }
 }
 
 /// Keeps the plan rows still between refreshes.
@@ -113,14 +182,14 @@ struct PlanReading {
 /// as a placeholder, a reading that lost a window keeps the last one, and a window whose reset has
 /// passed shows its full allowance.
 struct PlanBook {
-    private var readings: [String: PlanEntry] = [:]
+    private var readings: [String: [PlanEntry]] = [:]
     private var names: [String: String] = [:]
     private var shown: Set<String> = []
     private var columns: [String: Set<PlanWindowKind>] = [:]
 
     /// Vendors whose accounts the daemon can read usage for. Others, such as Bedrock or a pool,
     /// never produce a reading, so they never get a placeholder row either.
-    static let readableTypes: Set<String> = ["claude", "codex", "grok"]
+    static let readableTypes: Set<String> = ["claude", "codex", "grok", "antigravity"]
     static let defaultColumns: Set<PlanWindowKind> = [.session, .week]
 
     /// The rows to draw for `accounts`, which arrive in configuration order.
@@ -131,34 +200,41 @@ struct PlanBook {
             let name = names[account.providerId]
                 ?? DaemonSnapshotReader.providerName(account.providerId)
             let previous = readings[account.providerId]
-            let entry: PlanEntry
-            if let fresh = account.entry {
-                entry = PlanBook.carry(fresh, from: previous, now: now).renamed(name)
+            let entries: [PlanEntry]
+            if !account.entries.isEmpty {
+                entries = PlanBook.carryAll(account.entries, from: previous, now: now)
+                    .map { $0.renamed(accountName: name) }
             } else if let previous {
-                entry = PlanBook.carry(previous, from: nil, now: now).renamed(name)
+                entries = PlanBook.carryAll(previous, from: nil, now: now)
+                    .map { $0.renamed(accountName: name) }
             } else if PlanBook.readableTypes.contains(account.type)
                 && (account.awaiting || shown.contains(account.providerId))
             {
-                entry = PlanEntry(
-                    providerId: account.providerId,
-                    vendorType: account.type,
-                    vendor: DaemonSnapshotReader.vendorName(account.type),
-                    name: name,
-                    planName: nil,
-                    windows: [],
-                    fable: nil,
-                    exhausted: false
-                )
+                entries = [
+                    PlanEntry(
+                        providerId: account.providerId,
+                        vendorType: account.type,
+                        vendor: DaemonSnapshotReader.vendorName(account.type),
+                        name: name,
+                        planName: nil,
+                        windows: [],
+                        fable: nil,
+                        exhausted: false
+                    )
+                ]
             } else {
                 continue
             }
-            if !entry.isPlaceholder { readings[account.providerId] = entry }
+            let measured = entries.filter { !$0.isPlaceholder }
+            if !measured.isEmpty { readings[account.providerId] = measured }
             shown.insert(account.providerId)
-            columns[account.type, default: []].formUnion(entry.windows.map(\.kind))
+            for entry in entries {
+                columns[account.type, default: []].formUnion(entry.windows.map(\.kind))
+            }
             if let index = vendors.firstIndex(where: { $0.type == account.type }) {
-                vendors[index].plans.append(entry)
+                vendors[index].plans.append(contentsOf: entries)
             } else {
-                vendors.append((account.type, [entry]))
+                vendors.append((account.type, entries))
             }
         }
         return vendors.map { vendor in
@@ -170,6 +246,25 @@ struct PlanBook {
                 columns: (known.isEmpty ? PlanBook.defaultColumns : known).sorted()
             )
         }
+    }
+
+    private static func carryAll(
+        _ entries: [PlanEntry],
+        from previous: [PlanEntry]?,
+        now: Date
+    ) -> [PlanEntry] {
+        var result: [PlanEntry] = []
+        var seenGroups: Set<String> = []
+        for entry in entries {
+            if let groupId = entry.groupId { seenGroups.insert(groupId) }
+            let prior = previous?.first { $0.groupId == entry.groupId }
+            result.append(carry(entry, from: prior, now: now))
+        }
+        for prior in previous ?? [] {
+            guard let groupId = prior.groupId, !seenGroups.contains(groupId) else { continue }
+            result.append(carry(prior, from: nil, now: now))
+        }
+        return result
     }
 
     /// `entry` with any window it lacks taken from `previous`, and every window whose reset has
@@ -198,6 +293,8 @@ struct PlanBook {
         let stillSpent = entry.exhausted && (isFull || !wasFull)
         return PlanEntry(
             providerId: entry.providerId,
+            groupId: entry.groupId,
+            groupLabel: entry.groupLabel ?? previous?.groupLabel,
             vendorType: entry.vendorType,
             vendor: entry.vendor,
             name: entry.name,
@@ -210,12 +307,18 @@ struct PlanBook {
 }
 
 private extension PlanEntry {
-    func renamed(_ name: String) -> PlanEntry {
+    func renamed(accountName: String) -> PlanEntry {
         PlanEntry(
             providerId: providerId,
+            groupId: groupId,
+            groupLabel: groupLabel,
             vendorType: vendorType,
             vendor: vendor,
-            name: name,
+            name: PlanEntry.displayName(
+                accountName: accountName,
+                vendor: vendor,
+                groupLabel: groupLabel
+            ),
             planName: planName,
             windows: windows,
             fable: fable,
@@ -356,27 +459,77 @@ enum DaemonSnapshotReader {
             else { continue }
             let type = provider["type"] as? String ?? "unknown"
             let name = configured.map { $0[id]?["name"] as? String ?? providerName(id) }
-            var entry: PlanEntry?
+            let accountName = name ?? providerName(id)
+            let vendor = vendorName(type)
+            var entries: [PlanEntry] = []
             if let usage = provider["usage"] as? [String: Any] {
-                let reported = usage["windows"] as? [String: Any]
-                let windows = usageWindows(reported)
-                if !windows.isEmpty {
-                    entry = PlanEntry(
-                        providerId: id,
-                        vendorType: type,
-                        vendor: vendorName(type),
-                        name: name ?? providerName(id),
-                        planName: (usage["planName"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-                        windows: windows,
-                        fable: window(reported?["fableWeekly"], kind: .fable),
-                        exhausted: usage["exhausted"] as? Bool ?? false
-                    )
+                let planName = (usage["planName"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                let usageExhausted = usage["exhausted"] as? Bool ?? false
+                if let rawGroups = usage["groups"] as? [[String: Any]], !rawGroups.isEmpty {
+                    var parsedGroups: [(id: String?, label: String?, windows: [PlanWindow])] = []
+                    for group in rawGroups {
+                        let windows = usageWindows(group["windows"] as? [String: Any])
+                        guard !windows.isEmpty else { continue }
+                        let groupId = (group["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                        let groupLabel = (group["label"] as? String).flatMap {
+                            $0.isEmpty ? nil : $0
+                        }
+                        parsedGroups.append((groupId, groupLabel, windows))
+                    }
+                    let anyGroupFull = parsedGroups.contains { $0.windows.contains(where: \.isFull) }
+                    for group in parsedGroups {
+                        let groupExhausted = anyGroupFull
+                            ? (usageExhausted && group.windows.contains(where: \.isFull))
+                            : usageExhausted
+                        entries.append(
+                            PlanEntry(
+                                providerId: id,
+                                groupId: group.id,
+                                groupLabel: group.label,
+                                vendorType: type,
+                                vendor: vendor,
+                                name: PlanEntry.displayName(
+                                    accountName: accountName,
+                                    vendor: vendor,
+                                    groupLabel: group.label
+                                ),
+                                planName: planName,
+                                windows: group.windows,
+                                fable: nil,
+                                exhausted: groupExhausted
+                            )
+                        )
+                    }
+                }
+                if entries.isEmpty {
+                    let reported = usage["windows"] as? [String: Any]
+                    let windows = usageWindows(reported)
+                    if !windows.isEmpty {
+                        entries.append(
+                            PlanEntry(
+                                providerId: id,
+                                vendorType: type,
+                                vendor: vendor,
+                                name: accountName,
+                                planName: planName,
+                                windows: windows,
+                                fable: window(reported?["fableWeekly"], kind: .fable),
+                                exhausted: usageExhausted
+                            )
+                        )
+                    }
                 }
             }
             let awaiting = provider["refreshing"] as? Bool == true || provider["checkedAt"] is NSNull
                 || provider["checkedAt"] == nil
             readings.append(
-                PlanReading(providerId: id, type: type, name: name, entry: entry, awaiting: awaiting)
+                PlanReading(
+                    providerId: id,
+                    type: type,
+                    name: name,
+                    entries: entries,
+                    awaiting: awaiting
+                )
             )
         }
         return (readings, totals(body["day"]))
@@ -387,6 +540,7 @@ enum DaemonSnapshotReader {
     static func providerName(_ id: String) -> String {
         switch id {
         case "claude", "codex", "grok": return "Current CLI"
+        case "antigravity": return "Antigravity"
         case "bedrock": return "Bedrock"
         default:
             return id
@@ -401,6 +555,7 @@ enum DaemonSnapshotReader {
         case "claude": return "Claude"
         case "codex": return "Codex"
         case "grok": return "Grok"
+        case "antigravity": return "Antigravity"
         case "bedrock": return "Amazon Bedrock"
         case "smart": return "Pool"
         default: return "Provider"

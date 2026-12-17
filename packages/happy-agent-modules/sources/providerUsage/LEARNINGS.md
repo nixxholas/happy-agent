@@ -95,3 +95,14 @@ module-owned table, so a restart neither forgets an account's last use nor resta
 carry token contents. Uses are announced at most once a minute per account, so a busy turn does not
 flood `provider.usage.updated`. A credential renewed after the latest failure, by inference or the
 vendor's own program, ends the streak, since only background renewals report their outcome.
+
+## Multi-bucket vendors spend each bucket independently
+
+Antigravity's `agy -p /usage` reports remaining percentages and optional ISO reset times for
+separate model buckets (`Gemini Models` and `Claude and GPT models`), each with five-hour and
+weekly limits. The daemon converts remaining percentages to `usedPercent` (`100 - remaining`),
+parses ISO reset times to epoch milliseconds (`null` when untouched), places `Gemini Models` on
+top-level `windows` for single-pair consumers, and publishes every bucket in `groups`. Because one
+full bucket does not prevent using the other, `providerAccountState` marks the whole account
+`blocked` only when every bucket has a full window, while still scheduling a post-reset recheck
+whenever any full bucket's reset is due.

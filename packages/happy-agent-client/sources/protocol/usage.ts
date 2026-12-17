@@ -42,10 +42,27 @@ export const providerAccountUsageCreditsSchema = Type.Object({
 });
 export type ProviderAccountUsageCredits = Static<typeof providerAccountUsageCreditsSchema>;
 
+/** One model-bucket quota group reported by a multi-bucket vendor such as Antigravity. */
+export const providerAccountUsageGroupSchema = Type.Object({
+    id: Type.String(),
+    label: Type.String(),
+    windows: Type.Object({
+        fiveHour: Nullable(providerAccountUsageWindowSchema),
+        weekly: Nullable(providerAccountUsageWindowSchema),
+        monthly: Nullable(providerAccountUsageWindowSchema),
+    }),
+});
+export type ProviderAccountUsageGroup = Static<typeof providerAccountUsageGroupSchema>;
+
 /** The complete latest normalized account-usage reading from one vendor. */
 export const providerAccountUsageSchema = Type.Object({
     providerId: Type.String(),
-    vendor: Type.Union([Type.Literal("claude"), Type.Literal("codex"), Type.Literal("grok")]),
+    vendor: Type.Union([
+        Type.Literal("claude"),
+        Type.Literal("codex"),
+        Type.Literal("grok"),
+        Type.Literal("antigravity"),
+    ]),
     capturedAt: Type.Number(),
     planName: Nullable(Type.String()),
     exhausted: Type.Boolean(),
@@ -56,6 +73,8 @@ export const providerAccountUsageSchema = Type.Object({
         /** Claude's separate weekly Fable allowance. Omitted or null when unreported. */
         fableWeekly: Type.Optional(Nullable(providerAccountUsageWindowSchema)),
     }),
+    /** Model-bucket quota groups reported by multi-bucket vendors such as Antigravity. */
+    groups: Type.Optional(Type.Array(providerAccountUsageGroupSchema)),
     credits: Nullable(providerAccountUsageCreditsSchema),
 });
 export type ProviderAccountUsage = Static<typeof providerAccountUsageSchema>;
