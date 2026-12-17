@@ -103,7 +103,12 @@ import {
 } from "./impl/readProviderLogin.js";
 import { refreshForeignAgentModels } from "./impl/foreignAgentModels.js";
 import { refreshOpenAICompatibleMetadata } from "./impl/openAICompatibleModels.js";
-import { readAntigravityUsage, type HarnessUsageWindow } from "./impl/harnessUsage.js";
+import {
+    readAntigravityUsage,
+    resolveAntigravityExecutable,
+    type ConfiguredProviderUsage,
+    type HarnessUsageWindow,
+} from "./impl/harnessUsage.js";
 import {
     hasConfiguredProviderUsageSource,
     loadConfiguredProviderUsage,
@@ -1735,6 +1740,7 @@ export interface RuntimeProviderStateUpdate {
  */
 /** How each provider family is named in a sentence, such as "Couldn't reach Claude". */
 const VENDOR_NAMES: Readonly<Record<string, string>> = {
+    antigravity: "Antigravity",
     bedrock: "Amazon Bedrock",
     claude: "Claude",
     codex: "Codex",
@@ -1968,7 +1974,7 @@ export class ConfigModule implements AgentModule {
     #connections: Record<string, RemoteConnectionEntry>;
     #instanceId: string | undefined;
     #peerMessaging: PeerMessagingConfig;
-    readonly #accountUsageListeners = new Set<(usage: ProviderUsage) => void>();
+    readonly #accountUsageListeners = new Set<(usage: ConfiguredProviderUsage) => void>();
     #harnessAsker: HarnessPermissionAsker | undefined;
     #harnessReviewer: HarnessPermissionReviewer | undefined;
     #resolvedScripted: ConfigInferenceOverride | undefined;
@@ -3161,10 +3167,14 @@ export class ConfigModule implements AgentModule {
         );
         if (route === undefined) return undefined;
         // The account the agent itself signs in with: the machine's environment and its harness's.
-        const reading = readAntigravityUsage({
-            ...process.env,
-            ...foreignAgentStart(route).env,
-        }).catch(() => undefined);
+        const reading = readAntigravityUsage(
+            {
+                ...process.env,
+                ...this.#environment,
+                ...foreignAgentStart(route).env,
+            },
+            harness.command === undefined ? {} : { command: harness.command },
+        ).catch(() => undefined);
         this.#harnessUsage.set(providerId, { at: Date.now(), reading });
         return await reading;
     }
@@ -3716,6 +3726,21 @@ export class ConfigModule implements AgentModule {
         if (configured.type === "bedrock") {
             return (await this.#hasLocalBedrockCredential(configured)) ? "available" : "missing";
         }
+        if (configured.type === "antigravity") {
+            if ((configured.apiKey?.trim().length ?? 0) > 0) return "available";
+            const harness = this.configuration.values.harnesses[providerId];
+            const environment: NodeJS.ProcessEnv = {
+                ...process.env,
+                ...this.#environment,
+                ...(harness?.env === undefined ? {} : harness.env),
+            };
+            return resolveAntigravityExecutable(
+                environment,
+                configured.command ?? harness?.command,
+            ) === null
+                ? "missing"
+                : "available";
+        }
         try {
             return (await this.resolveProviderUnchecked(providerId, undefined)) === null
                 ? "missing"
@@ -3779,7 +3804,7 @@ export class ConfigModule implements AgentModule {
      * a separate request against an endpoint that is itself rate limited. Returns the function
      * that ends the subscription.
      */
-    onProviderAccountUsage(listener: (usage: ProviderUsage) => void): () => void {
+    onProviderAccountUsage(listener: (usage: ConfiguredProviderUsage) => void): () => void {
         this.#accountUsageListeners.add(listener);
         return () => this.#accountUsageListeners.delete(listener);
     }
@@ -3906,7 +3931,7 @@ export class ConfigModule implements AgentModule {
     }
 
     /** Usage is bookkeeping beside the run, so a listener that throws never breaks inference. */
-    #reportAccountUsage(usage: ProviderUsage): void {
+    #reportAccountUsage(usage: ConfiguredProviderUsage): void {
         for (const listener of this.#accountUsageListeners) {
             try {
                 listener(usage);
@@ -4134,7 +4159,7 @@ export class ConfigModule implements AgentModule {
         ctx: Context,
         providerId: string,
         method?: ProviderUsageReadMethod,
-    ): Promise<import("@slopus/happy-providers").ProviderUsage | null> {
+    ): Promise<ConfiguredProviderUsage | null> {
         if (!this.#isAccountEnabled(providerId)) return null;
         return await this.readProviderUsageUnchecked(ctx, providerId, method);
     }
@@ -4144,10 +4169,12 @@ export class ConfigModule implements AgentModule {
         ctx: Context,
         providerId: string,
         method?: ProviderUsageReadMethod,
-    ): Promise<import("@slopus/happy-providers").ProviderUsage | null> {
+    ): Promise<ConfiguredProviderUsage | null> {
         return await loadConfiguredProviderUsage({
             ...(method === undefined ? {} : { method }),
             environment: { ...process.env, ...this.#environment },
+            harnesses: this.configuration.values.harnesses,
+            onSignIn: (signIn) => this.#reportSignIn(providerId, signIn),
             providerId,
             providers: this.configuration.values.providers,
             ignoreEnabled: true,

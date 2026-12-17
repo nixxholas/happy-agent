@@ -7,6 +7,8 @@ import {
     type HappyAgentEvent,
 } from "../sources/protocol/events.js";
 import {
+    providerAccountUsageGroupSchema,
+    providerAccountUsageSchema,
     providerUsageEntrySchema,
     providerUsageRefreshRequestSchema,
     providerUsageRefreshResponseSchema,
@@ -196,5 +198,109 @@ describe("provider-account usage protocol", () => {
                 skipped: [{ providerId: "codex", reason: "stale" }],
             }),
         ).toBe(false);
+    });
+
+    it("accepts Antigravity readings with primary windows and per-bucket window groups", () => {
+        const antigravityUsage = {
+            providerId: "antigravity",
+            vendor: "antigravity" as const,
+            capturedAt: 1_797_489_600_000,
+            planName: null,
+            exhausted: false,
+            windows: {
+                fiveHour: {
+                    usedPercent: 11,
+                    resetsAt: 1_797_498_174_000,
+                    startsAt: 1_797_480_174_000,
+                    durationMs: 18_000_000,
+                    capturedAt: 1_797_489_600_000,
+                },
+                weekly: {
+                    usedPercent: 16,
+                    resetsAt: 1_797_765_151_000,
+                    startsAt: 1_797_160_351_000,
+                    durationMs: 604_800_000,
+                    capturedAt: 1_797_489_600_000,
+                },
+                monthly: null,
+            },
+            groups: [
+                {
+                    id: "gemini_models",
+                    label: "Gemini Models",
+                    windows: {
+                        fiveHour: {
+                            usedPercent: 11,
+                            resetsAt: 1_797_498_174_000,
+                            startsAt: 1_797_480_174_000,
+                            durationMs: 18_000_000,
+                            capturedAt: 1_797_489_600_000,
+                        },
+                        weekly: {
+                            usedPercent: 16,
+                            resetsAt: 1_797_765_151_000,
+                            startsAt: 1_797_160_351_000,
+                            durationMs: 604_800_000,
+                            capturedAt: 1_797_489_600_000,
+                        },
+                        monthly: null,
+                    },
+                },
+                {
+                    id: "claude_and_gpt_models",
+                    label: "Claude and GPT models",
+                    windows: {
+                        fiveHour: {
+                            usedPercent: 0,
+                            resetsAt: null,
+                            startsAt: null,
+                            durationMs: 18_000_000,
+                            capturedAt: 1_797_489_600_000,
+                        },
+                        weekly: {
+                            usedPercent: 0,
+                            resetsAt: null,
+                            startsAt: null,
+                            durationMs: 604_800_000,
+                            capturedAt: 1_797_489_600_000,
+                        },
+                        monthly: null,
+                    },
+                },
+            ],
+            credits: null,
+        };
+
+        expect(Value.Check(providerAccountUsageGroupSchema, antigravityUsage.groups[0])).toBe(true);
+        expect(Value.Check(providerAccountUsageSchema, antigravityUsage)).toBe(true);
+        expect(
+            Value.Check(providerUsageUpdatedPayloadSchema, {
+                providerId: "antigravity",
+                usage: antigravityUsage,
+                checkedAt: 1_797_489_600_100,
+                error: null,
+                refreshedAt: 1_797_489_600_000,
+                refreshError: null,
+                retryAt: null,
+                refreshing: false,
+                signIn: "signed_in",
+            }),
+        ).toBe(true);
+        expect(
+            Value.Check(providerUsageEntrySchema, {
+                providerId: "antigravity",
+                type: "antigravity",
+                enabled: true,
+                models: [{ id: "antigravity/gemini-4-carbon", enabled: true }],
+                usage: antigravityUsage,
+                checkedAt: 1_797_489_600_100,
+                error: null,
+                refreshedAt: 1_797_489_600_000,
+                refreshError: null,
+                retryAt: null,
+                refreshing: false,
+                signIn: "signed_in",
+            }),
+        ).toBe(true);
     });
 });

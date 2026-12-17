@@ -12,6 +12,7 @@ export type {
     ProviderUsageCredits,
     ProviderUsageVendor,
     ProviderUsageWindow,
+    ProviderUsageWindowGroup,
 } from "@/core/ProviderUsage.js";
 export {
     ProviderUsageRequestError,

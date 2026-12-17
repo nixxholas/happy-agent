@@ -1,12 +1,13 @@
-export type ProviderUsageVendor = "claude" | "codex" | "grok";
+export type ProviderUsageVendor = "claude" | "codex" | "grok" | "antigravity";
 
 /**
  * One rate-limit or spend window a vendor reports.
  *
  * Vendors agree on the shape of a window but not on which ones exist: Codex
  * reports a rolling five-hour and weekly pair, Claude reports five-hour,
- * seven-day, and a separate Fable weekly allowance, and Grok reports a single
- * weekly or monthly billing period. A field is null when the vendor does not
+ * seven-day, and a separate Fable weekly allowance, Grok reports a single
+ * weekly or monthly billing period, and Antigravity reports five-hour and
+ * weekly allowances per model bucket. A field is null when the vendor does not
  * report it, never zero.
  */
 export interface ProviderUsageWindow {
@@ -25,6 +26,17 @@ export interface ProviderUsageWindow {
      * reading did not mention keeps its real age.
      */
     capturedAt?: number;
+}
+
+/** One model-bucket quota group reported by a multi-bucket vendor such as Antigravity. */
+export interface ProviderUsageWindowGroup {
+    id: string;
+    label: string;
+    windows: {
+        fiveHour: ProviderUsageWindow | null;
+        weekly: ProviderUsageWindow | null;
+        monthly: ProviderUsageWindow | null;
+    };
 }
 
 /**
@@ -65,6 +77,8 @@ export interface ProviderUsage {
          */
         fableWeekly?: ProviderUsageWindow | null;
     };
+    /** Model-bucket quota groups reported by multi-bucket vendors such as Antigravity. */
+    groups?: readonly ProviderUsageWindowGroup[];
     /** Spendable balance, or null when the vendor reports none. */
     credits: ProviderUsageCredits | null;
 }

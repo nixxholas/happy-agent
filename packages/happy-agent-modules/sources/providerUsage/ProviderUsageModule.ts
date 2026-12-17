@@ -2,7 +2,6 @@ import { agentDatabase, withAgentDatabase, type AgentModule } from "@slopus/happ
 import {
     ProviderUsageRequestError,
     type ClaudeUsageEndpointRefusal,
-    type ProviderUsage,
     type ProviderUsageWindow,
 } from "@slopus/happy-providers";
 import {
@@ -17,9 +16,11 @@ import {
 
 import {
     ConfigModule,
+    type ConfiguredProviderUsage,
     type ProviderLoginChange,
     type ProviderLoginTimes,
     type ProviderSignInObservation,
+    type ProviderUsageWindowGroup,
 } from "../config/index.js";
 import {
     providerAccountActivityMigrations,
@@ -29,6 +30,7 @@ import {
 } from "./persistence/accountActivity.js";
 import {
     providerAccountState,
+    recheckResetOf,
     windowsOf,
     type ProviderAccountState,
 } from "./providerAccountState.js";
@@ -83,7 +85,7 @@ export type ProviderAccountSignIn = ProviderSignInObservation | "unknown";
 
 export interface ProviderUsageEntry {
     readonly providerId: string;
-    readonly usage: ProviderUsage | null;
+    readonly usage: ConfiguredProviderUsage | null;
     /** When the daemon last finished asking, successfully or not. */
     readonly checkedAt: number | null;
     /** Why no reading is available at all. */
@@ -418,7 +420,7 @@ export class ProviderUsageModule implements AgentModule {
      * constrains the account and stay silent about the rest — so it is merged onto what is
      * already known rather than replacing it and erasing a window nobody asked about.
      */
-    #observe(usage: ProviderUsage): void {
+    #observe(usage: ConfiguredProviderUsage): void {
         const previous = this.#entries.get(usage.providerId);
         // A reading from an account this installation does not have configured is not ours.
         if (previous === undefined) return;
@@ -891,8 +893,7 @@ export class ProviderUsageModule implements AgentModule {
     #reconsiderRecheck(providerId: string): void {
         if (this.#closed) return;
         const entry = this.#entries.get(providerId);
-        const resetAt =
-            entry === undefined ? null : resetOf(providerAccountState(entry.usage, Date.now()));
+        const resetAt = entry === undefined ? null : recheckResetOf(entry.usage, Date.now());
         if (resetAt === null) {
             this.#cancelRecheck(providerId);
             return;
@@ -998,12 +999,12 @@ function isStale(entry: ProviderUsageEntry, olderThanMs: number, now: number): b
     return entry.refreshedAt === null || now - entry.refreshedAt >= olderThanMs;
 }
 
-function measuresWindow(usage: ProviderUsage): boolean {
+function measuresWindow(usage: ConfiguredProviderUsage): boolean {
     return windowsOf(usage).some((window) => window !== null);
 }
 
 /** Give every window the instant it was measured, so carrying it forward keeps its real age. */
-function stampWindows(usage: ProviderUsage): ProviderUsage {
+function stampWindows(usage: ConfiguredProviderUsage): ConfiguredProviderUsage {
     const stamp = (window: ProviderUsageWindow | null): ProviderUsageWindow | null =>
         window === null ? null : { ...window, capturedAt: window.capturedAt ?? usage.capturedAt };
     return {
@@ -1016,6 +1017,18 @@ function stampWindows(usage: ProviderUsage): ProviderUsage {
                 ? {}
                 : { fableWeekly: stamp(usage.windows.fableWeekly) }),
         },
+        ...(usage.groups === undefined
+            ? {}
+            : {
+                  groups: usage.groups.map((group) => ({
+                      ...group,
+                      windows: {
+                          fiveHour: stamp(group.windows.fiveHour),
+                          weekly: stamp(group.windows.weekly),
+                          monthly: stamp(group.windows.monthly),
+                      },
+                  })),
+              }),
     };
 }
 
@@ -1028,10 +1041,10 @@ function stampWindows(usage: ProviderUsage): ProviderUsage {
  * `capturedAt`, and a reading that measured no window does not move the reading's `capturedAt`.
  */
 function mergeProviderUsage(
-    previous: ProviderUsage | null,
-    next: ProviderUsage,
+    previous: ConfiguredProviderUsage | null,
+    next: ConfiguredProviderUsage,
     now: number,
-): ProviderUsage {
+): ConfiguredProviderUsage {
     if (previous === null) return next;
     const carried = (
         current: ProviderUsageWindow | null,
@@ -1049,6 +1062,7 @@ function mergeProviderUsage(
         }
         return older;
     };
+    const mergedGroups = mergeGroups(previous.groups, next.groups, carried);
     return {
         ...next,
         capturedAt: measuresWindow(next) ? next.capturedAt : previous.capturedAt,
@@ -1059,20 +1073,57 @@ function mergeProviderUsage(
             monthly: carried(next.windows.monthly, previous.windows.monthly),
             ...carryNamedWindow(next.windows, previous.windows, "fableWeekly", carried),
         },
+        ...(mergedGroups === undefined ? {} : { groups: mergedGroups }),
         credits: next.credits ?? previous.credits,
     };
 }
 
+function mergeGroups(
+    previous: readonly ProviderUsageWindowGroup[] | undefined,
+    next: readonly ProviderUsageWindowGroup[] | undefined,
+    carried: (
+        current: ProviderUsageWindow | null,
+        older: ProviderUsageWindow | null,
+    ) => ProviderUsageWindow | null,
+): readonly ProviderUsageWindowGroup[] | undefined {
+    if (next === undefined && previous === undefined) return undefined;
+    const olderById = new Map((previous ?? []).map((group) => [group.id, group]));
+    const result: ProviderUsageWindowGroup[] = [];
+    for (const group of next ?? []) {
+        const older = olderById.get(group.id);
+        olderById.delete(group.id);
+        result.push({
+            ...group,
+            windows: {
+                fiveHour: carried(group.windows.fiveHour, older?.windows.fiveHour ?? null),
+                weekly: carried(group.windows.weekly, older?.windows.weekly ?? null),
+                monthly: carried(group.windows.monthly, older?.windows.monthly ?? null),
+            },
+        });
+    }
+    for (const older of olderById.values()) {
+        const fiveHour = carried(null, older.windows.fiveHour);
+        const weekly = carried(null, older.windows.weekly);
+        const monthly = carried(null, older.windows.monthly);
+        if (fiveHour !== null || weekly !== null || monthly !== null) {
+            result.push({ ...older, windows: { fiveHour, weekly, monthly } });
+        }
+    }
+    return result;
+}
+
 function carryNamedWindow(
-    next: ProviderUsage["windows"],
-    previous: ProviderUsage["windows"],
+    next: ConfiguredProviderUsage["windows"],
+    previous: ConfiguredProviderUsage["windows"],
     key: string,
     carried: (
         current: ProviderUsageWindow | null,
         older: ProviderUsageWindow | null,
     ) => ProviderUsageWindow | null,
 ): Record<string, ProviderUsageWindow | null> {
-    const windows = (usage: ProviderUsage["windows"]): Record<string, ProviderUsageWindow | null> =>
+    const windows = (
+        usage: ConfiguredProviderUsage["windows"],
+    ): Record<string, ProviderUsageWindow | null> =>
         usage as Record<string, ProviderUsageWindow | null>;
     const current = windows(next)[key] ?? null;
     const older = windows(previous)[key] ?? null;

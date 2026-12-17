@@ -225,6 +225,13 @@ internal sealed class DaemonClient
     [DataMember(Name = "planName")] public string PlanName { get; set; }
     [DataMember(Name = "exhausted")] public bool? Exhausted { get; set; }
     [DataMember(Name = "windows")] public UsageWindows Windows { get; set; }
+    [DataMember(Name = "groups")] public UsageGroup[] Groups { get; set; }
+}
+[DataContract] internal sealed class UsageGroup
+{
+    [DataMember(Name = "id")] public string Id { get; set; }
+    [DataMember(Name = "label")] public string Label { get; set; }
+    [DataMember(Name = "windows")] public UsageWindows Windows { get; set; }
 }
 [DataContract] internal sealed class UsageWindows
 {

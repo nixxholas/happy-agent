@@ -10,7 +10,11 @@ import {
 import { createRootContext, type Context } from "@steve.kite/stdlib";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ConfigModule, type ProviderSignInObservation } from "../../sources/config/index.js";
+import {
+    ConfigModule,
+    type ConfiguredProviderUsage,
+    type ProviderSignInObservation,
+} from "../../sources/config/index.js";
 import {
     PROVIDER_USAGE_RESET_RECHECK_DELAY_MS,
     PROVIDER_USAGE_POLL_INTERVAL_MS,
@@ -53,14 +57,14 @@ async function createHarness(options: { sources?: readonly string[]; start?: boo
     let answer: (
         providerId: string,
         method: ReadMethod | undefined,
-    ) => Promise<ProviderUsage | null> = async () => null;
+    ) => Promise<ConfiguredProviderUsage | null> = async () => null;
     const load = vi
         .spyOn(config, "readProviderUsage")
         .mockImplementation(async (_ctx, providerId, method) => {
             reads.push({ providerId, method });
             return await answer(providerId, method);
         });
-    let observe: ((usage: ProviderUsage) => void) | undefined;
+    let observe: ((usage: ConfiguredProviderUsage) => void) | undefined;
     vi.spyOn(config, "onProviderAccountUsage").mockImplementation((listener) => {
         observe = listener;
         return () => undefined;
@@ -103,11 +107,11 @@ async function createHarness(options: { sources?: readonly string[]; start?: boo
             next: (
                 providerId: string,
                 method: ReadMethod | undefined,
-            ) => Promise<ProviderUsage | null>,
+            ) => Promise<ConfiguredProviderUsage | null>,
         ) => {
             answer = next;
         },
-        observe: (usage: ProviderUsage) => {
+        observe: (usage: ConfiguredProviderUsage) => {
             if (observe === undefined) throw new Error("Expected an in-band usage subscription");
             observe(usage);
         },
@@ -121,7 +125,7 @@ async function createHarness(options: { sources?: readonly string[]; start?: boo
     };
 }
 
-function reading(overrides: Partial<ProviderUsage> = {}): ProviderUsage {
+function reading(overrides: Partial<ConfiguredProviderUsage> = {}): ConfiguredProviderUsage {
     return {
         providerId: "claude",
         vendor: "claude",
@@ -1086,6 +1090,157 @@ describe("ProviderUsageModule", () => {
             await harness.module.close();
             await vi.advanceTimersByTimeAsync(10 * 60_000);
             expect(harness.load).not.toHaveBeenCalled();
+        });
+
+        it("keeps a multi-bucket account refreshable while one bucket remains usable, yet still rechecks the spent bucket after reset", async () => {
+            vi.useFakeTimers({ now: 1_800_000_000_000 });
+            const harness = await createHarness({ sources: ["claude"], start: true });
+            await vi.advanceTimersByTimeAsync(0);
+            const now = Date.now();
+            const geminiReset = now + 10 * 60_000;
+            const claudeGptReset = now + 20 * 60_000;
+            let currentUsage: ConfiguredProviderUsage = reading({
+                vendor: "antigravity" as ConfiguredProviderUsage["vendor"],
+                capturedAt: now,
+                exhausted: false,
+                windows: {
+                    fiveHour: window(100, geminiReset),
+                    weekly: window(16, now + 86_400_000),
+                    monthly: null,
+                },
+                groups: [
+                    {
+                        id: "gemini_models",
+                        label: "Gemini Models",
+                        windows: {
+                            fiveHour: window(100, geminiReset),
+                            weekly: window(16, now + 86_400_000),
+                            monthly: null,
+                        },
+                    },
+                    {
+                        id: "claude_and_gpt_models",
+                        label: "Claude and GPT models",
+                        windows: {
+                            fiveHour: {
+                                usedPercent: 0,
+                                resetsAt: null,
+                                startsAt: null,
+                                durationMs: 18_000_000,
+                            },
+                            weekly: {
+                                usedPercent: 0,
+                                resetsAt: null,
+                                startsAt: null,
+                                durationMs: 604_800_000,
+                            },
+                            monthly: null,
+                        },
+                    },
+                ],
+            });
+            harness.answer(async () => currentUsage);
+
+            await harness.module.refresh(harness.ctx, "claude");
+            // Every group window gets stamped with capturedAt, and the account stays measured
+            // because the secondary bucket still has capacity.
+            expect(harness.entry("claude")?.usage?.groups?.[0]?.windows.fiveHour?.capturedAt).toBe(
+                now,
+            );
+            expect(harness.module.accountState("claude")).toEqual({ kind: "measured" });
+            expect(
+                harness.module.requestRefresh(harness.ctx, {
+                    providerIds: ["claude"],
+                    force: true,
+                }),
+            ).toEqual({
+                started: ["claude"],
+                skipped: [],
+            });
+            await vi.advanceTimersByTimeAsync(0);
+
+            // When Gemini Models resets, the scheduled recheck automatically re-reads 30s later.
+            const readsBeforeReset = harness.load.mock.calls.length;
+            currentUsage = {
+                ...currentUsage,
+                capturedAt: geminiReset + PROVIDER_USAGE_RESET_RECHECK_DELAY_MS,
+                windows: {
+                    ...currentUsage.windows,
+                    fiveHour: window(5, geminiReset + 18_000_000),
+                },
+                groups: [
+                    {
+                        id: "gemini_models",
+                        label: "Gemini Models",
+                        windows: {
+                            fiveHour: window(5, geminiReset + 18_000_000),
+                            weekly: window(16, now + 86_400_000),
+                            monthly: null,
+                        },
+                    },
+                    currentUsage.groups![1]!,
+                ],
+            };
+            await vi.advanceTimersByTimeAsync(
+                10 * 60_000 + PROVIDER_USAGE_RESET_RECHECK_DELAY_MS + 1,
+            );
+            expect(harness.load.mock.calls.length).toBe(readsBeforeReset + 1);
+            expect(harness.entry("claude")?.usage?.groups?.[0]?.windows.fiveHour?.usedPercent).toBe(
+                5,
+            );
+
+            // Once every bucket has a full window, the whole account is blocked until the earliest
+            // bucket resets.
+            currentUsage = {
+                ...currentUsage,
+                capturedAt: Date.now(),
+                exhausted: true,
+                windows: {
+                    fiveHour: window(100, claudeGptReset + 60_000),
+                    weekly: window(16, now + 86_400_000),
+                    monthly: null,
+                },
+                groups: [
+                    {
+                        id: "gemini_models",
+                        label: "Gemini Models",
+                        windows: {
+                            fiveHour: window(100, claudeGptReset + 60_000),
+                            weekly: window(16, now + 86_400_000),
+                            monthly: null,
+                        },
+                    },
+                    {
+                        id: "claude_and_gpt_models",
+                        label: "Claude and GPT models",
+                        windows: {
+                            fiveHour: window(100, claudeGptReset),
+                            weekly: window(10, now + 86_400_000),
+                            monthly: null,
+                        },
+                    },
+                ],
+            };
+            await harness.module.refresh(harness.ctx, "claude", { force: true });
+            expect(harness.module.accountState("claude")).toEqual({
+                kind: "blocked",
+                resetsAt: claudeGptReset,
+            });
+            expect(
+                harness.module.requestRefresh(harness.ctx, {
+                    providerIds: ["claude"],
+                    force: true,
+                }),
+            ).toEqual({
+                started: [],
+                skipped: [
+                    {
+                        providerId: "claude",
+                        reason: "blocked_until_reset",
+                        until: claudeGptReset,
+                    },
+                ],
+            });
         });
     });
 });
